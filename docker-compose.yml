@@ -1,0 +1,121 @@
+name: bikecast
+
+x-spark-image: &spark-image
+  image: bikecast-spark:latest
+  build: ./spark
+
+services:
+  # ---------------------------------------------------------------- Kafka (KRaft, no ZooKeeper)
+  kafka:
+    image: apache/kafka:4.0.0
+    hostname: kafka
+    ports:
+      - "29092:29092"   # for clients on your laptop: localhost:29092
+    environment:
+      CLUSTER_ID: "4L6g3nShT-eMCtK--X86sw"   # any base64-encoded UUID; fixed so the data volume can be reused
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_LOG_RETENTION_HOURS: 48
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+
+  # Creates the topics once Kafka is healthy, then exits.
+  kafka-init:
+    image: apache/kafka:4.0.0
+    depends_on:
+      kafka:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --create --if-not-exists
+        --topic velib.station_status --partitions 3 --replication-factor 1 &&
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:9092 --describe --topic velib.station_status
+    restart: "no"
+
+  # ---------------------------------------------------------------- Vélib' producer
+  velib-producer:
+    build: ./producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: velib.station_status
+      POLL_INTERVAL_SECONDS: 10
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Spark standalone cluster
+  spark-master:
+    <<: *spark-image
+    hostname: spark-master
+    command: ["spark-class", "org.apache.spark.deploy.master.Master",
+              "--host", "spark-master", "--port", "7077", "--webui-port", "8080"]
+    ports:
+      - "8080:8080"   # master UI
+
+  spark-worker:
+    <<: *spark-image
+    depends_on:
+      - spark-master
+    command: ["spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
+    environment:
+      SPARK_WORKER_CORES: 2
+      SPARK_WORKER_MEMORY: 2g
+    # scale with: docker compose up -d --scale spark-worker=2
+
+  # Driver: submits the streaming job to the cluster (client mode).
+  spark-driver:
+    <<: *spark-image
+    hostname: spark-driver
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      spark-master:
+        condition: service_started
+      spark-worker:
+        condition: service_started
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: velib.station_status
+    command:
+      - spark-submit
+      - --master
+      - spark://spark-master:7077
+      - --packages
+      - org.apache.spark:spark-sql-kafka-0-10_2.13:4.0.1
+      - --conf
+      - spark.jars.ivy=/opt/ivy
+      - --conf
+      - spark.driver.host=spark-driver
+      - --conf
+      - spark.executor.memory=1g
+      - --conf
+      - spark.sql.shuffle.partitions=6
+      - /opt/bikecast/jobs/stream_station_status.py
+    volumes:
+      - ./spark/jobs:/opt/bikecast/jobs:ro
+      - ivy-cache:/opt/ivy
+    ports:
+      - "4040:4040"   # driver / streaming UI
+    restart: on-failure
+
+volumes:
+  kafka-data:
+  ivy-cache:
